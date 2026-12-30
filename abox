@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# abox - run an agent (or any command) that can only see the current folder.
+set -euo pipefail
+shopt -s nullglob
+
+die() { echo "abox: $*" >&2; exit 1; }
+usage() {
+  cat <<'H'
+Usage: abox [options] command [args...]
+
+  abox claude                     Claude only sees the current folder
+  abox -r ../library codex        add a folder, read-only
+  abox -w ~/data claude           add a folder, read-write
+  abox bash                       a shell in the box, to check what is visible
+
+Options:
+  -r PATH      add a file or folder, read-only (repeatable)
+  -w PATH      add a file or folder, read-write (repeatable)
+  -e VARIABLE  pass an environment variable, e.g. -e ANTHROPIC_API_KEY (repeatable)
+  -p PROFILE   use a separate box home (default: default)
+  -h           this help
+
+The box home is ~/.local/share/abox/PROFILE: it holds logins and sessions.
+H
+}
+
+ro=() rw=() keep=() profile=default
+while getopts ":r:w:e:p:h" o; do
+  case $o in
+    r) ro+=("$OPTARG") ;;
+    w) rw+=("$OPTARG") ;;
+    e) [[ $OPTARG =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "-e takes only the variable name"
+       keep+=("$OPTARG") ;;
+    p) profile=$OPTARG ;;
+    h) usage; exit 0 ;;
+    :) die "option -$OPTARG needs a value" ;;
+    *) die "unknown option: -$OPTARG (see abox -h)" ;;
+  esac
+done
+shift $((OPTIND - 1))
+(($#)) || { usage; exit 1; }
+[[ $profile =~ ^[A-Za-z0-9_-]+$ ]] || die "invalid profile name: $profile"
+((EUID)) || die "do not run it as root"
+command -v bwrap >/dev/null || die "bubblewrap is missing: sudo apt install bubblewrap"
+
+home=$(realpath "$HOME")
+store=$home/.local/share/abox
+boxhome=$store/$profile
+
+# Refuse paths that would expose too much: /, system folders, the home folder
+# (or any folder containing it) and abox's own data.
+check() {
+  case $1 in
+    / | /usr | /usr/* | /etc | /etc/* | /proc | /proc/* | /sys | /sys/* | /dev | /dev/* | \
+    /run | /run/* | /var | /boot | /boot/* | /root | /root/* | /tmp | /home | /mnt | /media)
+      die "path not allowed: $1" ;;
+  esac
+  [[ $home/ != "$1"/* ]] || die "refusing to expose your whole home: cd into a project folder"
+  [[ $store/ != "$1"/* && $1/ != "$store"/* ]] || die "path not allowed: $1"
+}
+
+project=$(pwd -P)
+check "$project"
+mkdir -p "$boxhome"
+chmod 700 "$store" "$boxhome"
+
+# Git name and email, without copying the rest of the configuration.
+if [[ ! -e $boxhome/.gitconfig ]] && command -v git >/dev/null; then
+  for k in user.name user.email; do
+    v=$(git config --global "$k" || true)
+    [[ -z $v ]] || git config --file "$boxhome/.gitconfig" "$k" "$v"
+  done
+fi
+
+args=(
+  --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
+  --die-with-parent --hostname abox
+  --ro-bind /usr /usr --ro-bind /etc /etc --ro-bind-try /opt /opt
+  --proc /proc --dev /dev --tmpfs /tmp --tmpfs /run --tmpfs /var --dir /var/tmp
+)
+for d in /bin /sbin /lib /lib32 /lib64 /libx32; do
+  if [[ -L $d ]]; then args+=(--symlink "$(readlink "$d")" "$d")
+  elif [[ -d $d ]]; then args+=(--ro-bind "$d" "$d"); fi
+done
+# On Ubuntu /etc/resolv.conf points into /run.
+dns=$(realpath -e /etc/resolv.conf 2>/dev/null || true)
+[[ $dns != /run/* ]] || args+=(--ro-bind "$dns" "$dns")
+
+args+=(--bind "$boxhome" "$home")
+
+# Programs installed in the home folder, read-only.
+tools=()
+for t in .local/bin .local/share/claude/versions .local/share/pipx .local/share/uv \
+         .local/share/pnpm .local/lib .nvm .volta .fnm .local/share/fnm .npm-global \
+         .bun/bin .bun/install/global .opencode/bin .cargo/bin .rustup .pyenv .deno/bin go/bin; do
+  p=$home/$t
+  [[ -e $p ]] || continue
+  tools+=("$p"); args+=(--ro-bind "$p" "$p")
+  r=$(realpath "$p"); [[ $r == "$p" ]] || die "$p is a symlink to $r, which is not supported"
+done
+
+visible=(/usr /opt /bin /sbin "${tools[@]}" "$project")
+args+=(--bind "$project" "$project")
+for p in "${ro[@]}"; do
+  r=$(realpath -e -- "$p") || die "no such path: $p"
+  check "$r"; args+=(--ro-bind "$r" "$r"); visible+=("$r")
+done
+for p in "${rw[@]}"; do
+  r=$(realpath -e -- "$p") || die "no such path: $p"
+  check "$r"; args+=(--bind "$r" "$r"); visible+=("$r")
+done
+args+=(--chdir "$project")
+
+# The command must live somewhere visible inside the box.
+cmd=$(type -P -- "$1") || die "command not found: $1"
+real=$(realpath "$cmd"); ok=
+for v in "${visible[@]}"; do [[ $real == "$v" || $real == "$v"/* ]] && ok=1; done
+[[ $ok ]] || die "$1 is at $real, which is not visible in the box: add its folder with -r"
+
+# Stop the box from typing commands into the host terminal (TIOCSTI).
+[[ $(cat /proc/sys/dev/tty/legacy_tiocsti 2>/dev/null || echo 1) == 0 ]] || args+=(--new-session)
+
+# Pass only harmless variables and those requested with -e. They are dropped here
+# rather than through bwrap arguments, because arguments are visible in ps.
+keep+=(PATH TERM COLORTERM TERM_PROGRAM LANG LANGUAGE TZ USER LOGNAME SHELL HOME)
+# shellcheck disable=SC2163
+while read -r _ _ fn; do export -nf "$fn"; done < <(declare -Fx)
+# shellcheck disable=SC2163
+while read -r v; do
+  [[ $v == LC_* || " ${keep[*]} " == *" $v "* ]] || export -n "$v" 2>/dev/null || true
+done < <(compgen -e)
+export HOME=$home ABOX=$profile DISABLE_AUTOUPDATER=1
+
+exec bwrap "${args[@]}" -- "$@"
