@@ -37,7 +37,7 @@ abox bash                         # a shell in the box, to look around
 | Current folder | read-write |
 | `/usr`, `/etc`, `/opt` and programs installed in your home (nvm, `~/.local/bin`…) | read-only |
 | Box home, stored in `~/.local/share/abox/PROFILE` | read-write |
-| Rest of your home, `~/.ssh`, Docker socket, other environment variables | not visible |
+| Rest of your home, `~/.ssh`, Docker socket, other environment variables (except basics such as `PATH`, `TERM` and proxy settings) | not visible |
 
 The box home keeps logins and sessions, so you need to log in to your agent again the first time.
 

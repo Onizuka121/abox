@@ -82,9 +82,16 @@ for d in /bin /sbin /lib /lib32 /lib64 /libx32; do
   if [[ -L $d ]]; then args+=(--symlink "$(readlink "$d")" "$d")
   elif [[ -d $d ]]; then args+=(--ro-bind "$d" "$d"); fi
 done
-# On Ubuntu /etc/resolv.conf points into /run.
-dns=$(realpath -e /etc/resolv.conf 2>/dev/null || true)
-[[ $dns != /run/* ]] || args+=(--ro-bind "$dns" "$dns")
+# /etc/resolv.conf is usually a symlink, possibly through several hops (/run,
+# /var/run, /mnt/wsl...). Put the final file where the first hop points.
+if [[ -L /etc/resolv.conf ]] && dns=$(realpath -e /etc/resolv.conf 2>/dev/null); then
+  hop=$(cd /etc && realpath -ms "$(readlink resolv.conf)")
+  case $hop in /etc/* | /usr/* | /opt/*) hop=$dns ;; esac
+  case $hop in /etc/* | /usr/* | /opt/*) ;; *) args+=(--ro-bind "$dns" "$hop") ;; esac
+fi
+# Used by nss-resolve, when the system resolves names through systemd-resolved.
+sock=/run/systemd/resolve/io.systemd.Resolve
+args+=(--ro-bind-try "$sock" "$sock")
 
 args+=(--bind "$boxhome" "$home")
 
@@ -122,7 +129,8 @@ for v in "${visible[@]}"; do [[ $real == "$v" || $real == "$v"/* ]] && ok=1; don
 
 # Pass only harmless variables and those requested with -e. They are dropped here
 # rather than through bwrap arguments, because arguments are visible in ps.
-keep+=(PATH TERM COLORTERM TERM_PROGRAM LANG LANGUAGE TZ USER LOGNAME SHELL HOME)
+keep+=(PATH TERM COLORTERM TERM_PROGRAM LANG LANGUAGE TZ USER LOGNAME SHELL HOME
+       http_proxy https_proxy no_proxy all_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY)
 # shellcheck disable=SC2163
 while read -r _ _ fn; do export -nf "$fn"; done < <(declare -Fx)
 # shellcheck disable=SC2163
